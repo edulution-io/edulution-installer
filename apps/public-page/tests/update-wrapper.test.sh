@@ -64,6 +64,10 @@ case $1 in
                 exit "${STUB_APPLY_RC:-0}"
                 ;;
             migrate) [[ -z "${STUB_MIGRATE_OUT:-}" ]] || echo "$STUB_MIGRATE_OUT"; exit "${STUB_MIGRATE_RC:-0}" ;;
+            keycloak-scope)
+                [[ -z "${STUB_SCOPE_ERR:-}" ]] || echo "$STUB_SCOPE_ERR" >&2
+                exit "${STUB_SCOPE_RC:-0}"
+                ;;
         esac
         ;;
 esac
@@ -600,6 +604,35 @@ migrate_recorded() {
 }
 PENDING=2.2.2 STUB_CHECK_RC=30 run_stamped --migration X --yes
 expect_case "--migration with a pending older restart migrates with that release and checks with its own" migrate_recorded
+
+# Keycloak's Admin API scope for the service clients: after every restart, in Keycloak's network namespace.
+line_of() { grep -n -m1 -- "$1" "$LOG" | cut -d: -f1; }
+scope_after_restart() {
+    rc_is 0 && logged "run --rm --network container:edulution-keycloak -v $WORK/dir/:/edulution-ui:ro" \
+        && [[ $(line_of "python -m update keycloak-scope") -gt $(line_of "up -d") ]]
+}
+run_wrapper --yes
+expect_case "the restart is followed by the Keycloak scope step" scope_after_restart
+
+PENDING=1 STUB_CHECK_RC=0 run_wrapper
+expect_case "a pending restart is followed by the Keycloak scope step" scope_after_restart
+
+no_scope() { rc_is 0 && not_logged "keycloak-scope"; }
+run_wrapper --yes --compose-only
+expect_case "--compose-only skips the Keycloak scope step" no_scope
+STUB_CHECK_RC=0 run_wrapper --yes
+expect_case "nothing to do skips the Keycloak scope step" no_scope
+
+scope_old_image() { rc_is 0 && ! grep -q "invalid choice" "$WORK/out"; }
+STUB_SCOPE_RC=2 STUB_SCOPE_ERR="error: argument command: invalid choice: 'keycloak-scope'" run_wrapper --yes
+expect_case "an image without the scope step is passed over quietly" scope_old_image
+
+scope_failed() {
+    rc_is 1 && grep -q "Keycloak antwortet nicht" "$WORK/out" && grep -q "python -m update keycloak-scope" "$WORK/out" \
+        && [[ ! -e $PENDING_FILE ]]
+}
+STUB_SCOPE_RC=1 STUB_SCOPE_ERR="Keycloak antwortet nicht" run_wrapper --yes
+expect_case "a failed scope step exits 1 and names the command" scope_failed
 
 # As released: the script's own image is pinned by digest, not by tag.
 DIGEST="sha256:$(printf '%064d' 0)"

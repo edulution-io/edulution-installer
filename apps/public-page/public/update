@@ -104,6 +104,30 @@ restart_services() {
     rm -f "$RESTART_PENDING"
 }
 
+keycloak_scope_hint() {
+    echo "    docker run --rm --network container:edulution-keycloak -v ${DIRECTORY}:/edulution-ui:ro ${EDULUTION_INSTALLER_IMAGE} python -m update keycloak-scope"
+}
+
+# Keycloak 26.8.2 lets only tokens with the client scope kc-admin-api into its Admin REST API. Its migration gives the
+# scope to its own clients only, so edu-api and edu-mailcow-sync of an existing realm get it here, in Keycloak's network
+# namespace. The restart has just started the release of EDULUTION_INSTALLER_IMAGE; an image without the step answers 2.
+keycloak_scope() {
+    local rc=0 err
+    err=$(docker run --rm --network container:edulution-keycloak -v "${DIRECTORY}:/edulution-ui:ro" \
+        "$EDULUTION_INSTALLER_IMAGE" python -m update keycloak-scope 2>&1 >&4) || rc=$?
+    # 2 is the usage error of an image without the step, whose message is of no use here.
+    [[ $rc -eq 2 || -z "$err" ]] || echo "$err"
+    case $rc in
+        0 | 2) ;;
+        *)
+            echo "[!] Die Dienste laufen, aber edu-api und edu-mailcow-sync konnten den Client-Scope kc-admin-api in"
+            echo "    Keycloak nicht erhalten (Code ${rc}). Ohne ihn antwortet die Admin-API mit 401. Erneut versuchen mit:"
+            keycloak_scope_hint
+            exit 1
+            ;;
+    esac
+}
+
 # edu-api's environment as Compose resolves it (edulution.env, docker-compose.override.yml, interpolation),
 # for the check of the database user. It holds secrets: mktemp creates it readable by root only, and it is
 # removed on exit. Handed over in the environment, which images without this check ignore.
@@ -336,6 +360,7 @@ main() {
                     check_before_restart
                     echo "Die Dateien sind aktuell; der Neustart der Dienste nach dem letzten Update wird nachgeholt."
                     restart_services
+                    keycloak_scope
                     echo "Update abgeschlossen."
                     if newer "$OWN_VERSION" "$EDULUTION_INSTALLER_VERSION"; then
                         echo "Version ${OWN_VERSION} ist verfügbar; ein weiterer Aufruf des Updates wendet sie an."
@@ -433,6 +458,7 @@ main() {
     # Also after an update that only set the version header: what the restart starts is checked here.
     check_before_restart
     restart_services
+    keycloak_scope
     if [[ -n "$MIGRATION" ]]; then
         echo "Migration ${MIGRATION} abgeschlossen."
     else

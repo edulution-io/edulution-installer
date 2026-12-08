@@ -1,0 +1,120 @@
+"""Gives edu-api and edu-mailcow-sync the client scope kc-admin-api in an existing realm.
+
+Since Keycloak 26.8.2 the Admin REST API accepts only tokens that carry the scope kc-admin-api. The
+migration of 26.8.2 creates the scope in every realm but assigns it to admin-cli and
+security-admin-console only. Both service clients read users and groups over the Admin API, so without
+the scope every call answers 401. A fresh installation gets it from the realm template; the realm of an
+existing installation is not imported again, so update.sh runs this after the restart.
+"""
+
+import json
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+from typing import Any
+
+from update.envfile import EnvFile
+from update.installation import ENV
+
+SCOPE = "kc-admin-api"
+REALM = "edulution"
+CLIENTS = ("edu-api", "edu-mailcow-sync")
+# Keycloak's own port, reached from a container in its network namespace.
+DEFAULT_URL = "http://localhost:8080/auth"
+
+
+class KeycloakError(Exception):
+    pass
+
+
+class _Admin:
+    def __init__(self, base: str, timeout: float):
+        self.base = base.rstrip("/")
+        self.timeout = timeout
+        self.token = None
+
+    def _request(
+        self, method: str, path: str, data: bytes | None = None, headers: dict | None = None
+    ) -> Any:
+        request = urllib.request.Request(self.base + path, data=data, method=method, headers=headers or {})
+        if self.token:
+            request.add_header("Authorization", f"Bearer {self.token}")
+        with urllib.request.urlopen(request, timeout=self.timeout) as response:
+            body = response.read()
+        return json.loads(body) if body else None
+
+    def login(self, user: str, password: str) -> None:
+        form = urllib.parse.urlencode(
+            {"grant_type": "password", "client_id": "admin-cli", "username": user, "password": password}
+        ).encode()
+        answer = self._request(
+            "POST",
+            "/realms/master/protocol/openid-connect/token",
+            form,
+            {"Content-Type": "application/x-www-form-urlencoded"},
+        )
+        self.token = answer["access_token"]
+
+    def get(self, path: str) -> Any:
+        return self._request("GET", path)
+
+    def put(self, path: str) -> None:
+        self._request("PUT", path)
+
+
+def _wait(admin: _Admin, wait_seconds: float, interval: float) -> None:
+    # After the restart Keycloak migrates its database before it answers.
+    deadline = time.monotonic() + wait_seconds
+    while True:
+        try:
+            admin.get("/realms/master")
+            return
+        except (urllib.error.URLError, OSError) as err:
+            if time.monotonic() >= deadline:
+                raise KeycloakError(f"Keycloak antwortet nicht unter {admin.base}: {err}") from None
+        time.sleep(interval)
+
+
+def _credentials(root: Path) -> tuple[str, str]:
+    env = EnvFile.parse((root / ENV).read_bytes().decode("utf-8"))
+    user, password = env.get("KEYCLOAK_ADMIN"), env.get("KEYCLOAK_ADMIN_PASSWORD")
+    if not user or not password:
+        raise KeycloakError(f"KEYCLOAK_ADMIN und KEYCLOAK_ADMIN_PASSWORD fehlen in {ENV}.")
+    return user, password
+
+
+def assign_admin_api_scope(
+    root: Path,
+    base: str = DEFAULT_URL,
+    *,
+    wait_seconds: float = 300,
+    interval: float = 3,
+    timeout: float = 30,
+) -> list[str]:
+    """Assign the scope as a default scope to the clients that lack it; return their client IDs."""
+    user, password = _credentials(root)
+    admin = _Admin(base, timeout)
+    _wait(admin, wait_seconds, interval)
+    try:
+        admin.login(user, password)
+        realm = f"/admin/realms/{REALM}"
+        scope = next((s for s in admin.get(f"{realm}/client-scopes") if s.get("name") == SCOPE), None)
+        if scope is None:
+            # Keycloak before 26.8.2: neither the scope nor the audience check exists.
+            return []
+        assigned = []
+        for client_id in CLIENTS:
+            query = urllib.parse.urlencode({"clientId": client_id})
+            for client in admin.get(f"{realm}/clients?{query}"):
+                path = f"{realm}/clients/{client['id']}/default-client-scopes"
+                if any(s.get("id") == scope["id"] for s in admin.get(path)):
+                    continue
+                admin.put(f"{path}/{scope['id']}")
+                assigned.append(client_id)
+        return assigned
+    except urllib.error.HTTPError as err:
+        raise KeycloakError(f"Keycloak antwortet {err.code} auf {err.filename}.") from None
+    except (urllib.error.URLError, OSError, ValueError, KeyError, TypeError) as err:
+        raise KeycloakError(f"Keycloak-Anfrage fehlgeschlagen: {err}") from None

@@ -6,6 +6,8 @@ from pathlib import Path
 
 from update.drift import DB_CREDENTIALS_MESSAGE, check, db_credentials_missing, exit_code, fingerprint, to_json
 from update.installation import COMPOSE
+from update.keycloak import DEFAULT_URL as KEYCLOAK_URL
+from update.keycloak import SCOPE, KeycloakError, assign_admin_api_scope
 from update.migrations import MIGRATIONS
 from update.runner import UpdateError, apply, init, migrate
 from update.templates import history, target_compose, target_version
@@ -110,6 +112,15 @@ def _run(args) -> int:
         init(root, target_version=version, registry=MIGRATIONS)
         print(f"Installation für Updates vorbereitet (Version {version}).")
         return 0
+    if args.command == "keycloak-scope":
+        try:
+            assigned = assign_admin_api_scope(root, args.url)
+        except KeycloakError as err:
+            print(str(err), file=sys.stderr)
+            return 1
+        if assigned:
+            print(f"Keycloak: Client-Scope {SCOPE} für {', '.join(assigned)} gesetzt.")
+        return 0
 
     if not args.yes:
         print("Ohne --yes wird nichts geändert.", file=sys.stderr)
@@ -167,6 +178,11 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("--discard-local-changes", action="store_true")
 
     sub.add_parser("init", help="Frische Installation markieren (nur für den Installer)")
+
+    p = sub.add_parser(
+        "keycloak-scope", help="update.sh: edu-api und edu-mailcow-sync den Admin-API-Scope von Keycloak geben"
+    )
+    p.add_argument("--url", default=KEYCLOAK_URL, help="Keycloak inklusive /auth")
     return parser
 
 
