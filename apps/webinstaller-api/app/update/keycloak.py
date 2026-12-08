@@ -31,6 +31,9 @@ class KeycloakError(Exception):
 
 class _Admin:
     def __init__(self, base: str, timeout: float):
+        # urllib also opens file:// and ftp:// URLs; only Keycloak over HTTP is meant here.
+        if urllib.parse.urlsplit(base).scheme not in ("http", "https"):
+            raise KeycloakError(f"Keycloak-URL muss mit http:// oder https:// beginnen: {base}")
         self.base = base.rstrip("/")
         self.timeout = timeout
         self.token = None
@@ -41,6 +44,8 @@ class _Admin:
         request = urllib.request.Request(self.base + path, data=data, method=method, headers=headers or {})
         if self.token:
             request.add_header("Authorization", f"Bearer {self.token}")
+        # The scheme is checked in __init__, the paths are fixed.
+        # nosemgrep: python.lang.security.audit.dynamic-urllib-use-detected.dynamic-urllib-use-detected
         with urllib.request.urlopen(request, timeout=self.timeout) as response:
             body = response.read()
         return json.loads(body) if body else None

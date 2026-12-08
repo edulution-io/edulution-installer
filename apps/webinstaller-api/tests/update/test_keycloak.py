@@ -149,6 +149,11 @@ def test_http_error_names_the_code(keycloak, root):
         assign_admin_api_scope(root, keycloak.url)
 
 
+def test_only_http_urls(root):
+    with pytest.raises(KeycloakError, match="http"):
+        assign_admin_api_scope(root, "file:///etc")
+
+
 def test_missing_admin_credentials(keycloak, tmp_path):
     (tmp_path / ENV).write_text("KEYCLOAK_ADMIN=admin\n", encoding="utf-8")
     with pytest.raises(KeycloakError, match="KEYCLOAK_ADMIN_PASSWORD"):
