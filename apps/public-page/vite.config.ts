@@ -3,7 +3,7 @@ import react from '@vitejs/plugin-react';
 import { nxViteTsPaths } from '@nx/vite/plugins/nx-tsconfig-paths.plugin';
 import { viteStaticCopy } from 'vite-plugin-static-copy';
 import { resolve } from 'path';
-import thirdPartyLicenses from '../../tools/thirdPartyLicenses.ts';
+import thirdPartyLicenses from '../../tools/thirdPartyLicenses';
 
 export default defineConfig({
   root: import.meta.dirname,
