@@ -21,6 +21,10 @@ fi
 # Looking up the Keycloak container is logged apart as well.
 if [[ $1 == compose && " $* " == *" ps -q edu-keycloak "* ]]; then
     echo "$*" >> "$STUB_LOG.ps"
+    if [[ -n "${STUB_PS_RC:-}" ]]; then
+        echo "service \"edu-keycloak\" has neither an image nor a build context" >&2
+        exit "$STUB_PS_RC"
+    fi
     [[ -n "${STUB_KEYCLOAK_DOWN:-}" ]] || echo "${STUB_KEYCLOAK_ID:-kc1}"
     exit 0
 fi
@@ -650,6 +654,13 @@ expect_case "a stopped Keycloak is passed over with a notice" keycloak_down
 down_restart() { rc_is 0 && logged "up -d" && not_logged "keycloak-scope"; }
 STUB_KEYCLOAK_DOWN=1 run_wrapper --yes
 expect_case "a stopped Keycloak does not stop the restart" down_restart
+
+ps_failed() { rc_is 1 && not_logged "keycloak-scope" && grep -q "docker compose ps konnte" "$WORK/out"; }
+STUB_PS_RC=1 STUB_CHECK_RC=0 run_wrapper --yes
+expect_case "a failing docker compose ps is reported, not taken for a stopped Keycloak" ps_failed
+ps_failed_restart() { ps_failed && logged "up -d" && [[ ! -e $PENDING_FILE ]]; }
+STUB_PS_RC=1 run_wrapper --yes
+expect_case "a failing docker compose ps before the restart leaves it to Compose" ps_failed_restart
 
 scope_old_image() { rc_is 0 && logged "up -d" && ! grep -q "invalid choice\|unrecognized" "$WORK/out"; }
 STUB_LOGIN_RC=2 STUB_LOGIN_ERR="error: unrecognized arguments: --login-only" STUB_SCOPE_RC=2 \

@@ -68,7 +68,7 @@ class _Admin:
                 {"Content-Type": "application/x-www-form-urlencoded"},
             )
         except urllib.error.HTTPError as err:
-            # 401 for wrong credentials, 400 for a disabled user or a client without the password grant.
+            # 26.8.2 answers OAuth's invalid_grant (wrong password, disabled user) with 400; earlier versions with 401.
             if err.code in (400, 401):
                 raise KeycloakLoginError(
                     f"Keycloak lehnt die Anmeldung von {user} am Master-Realm ab (HTTP {err.code})."

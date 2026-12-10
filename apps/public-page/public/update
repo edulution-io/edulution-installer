@@ -97,7 +97,7 @@ restart_hint() {
 restart_services() {
     if ! docker compose --project-directory "$DIRECTORY" pull || ! docker compose --project-directory "$DIRECTORY" up -d; then
         echo "[!] Die Dateien wurden aktualisiert, aber das Neustarten der Dienste ist fehlgeschlagen."
-        echo "    Ein erneuter Aufruf des Updates versucht es noch einmal, oder von Hand:"
+        echo "    Ein erneuter Aufruf des Updates versucht es noch einmal:"
         restart_hint
         echo "    Sicherungen der alten Dateien: ${DIRECTORY}docker-compose-backups/"
         exit 1
@@ -107,7 +107,7 @@ restart_services() {
 
 # The running edu-keycloak container, found through Compose so that a changed container_name is followed.
 keycloak_container() {
-    docker compose --project-directory "$DIRECTORY" ps -q edu-keycloak 2>/dev/null | head -n 1
+    docker compose --project-directory "$DIRECTORY" ps -q edu-keycloak | head -n 1
 }
 
 # run_keycloak_scope <container> <args...>: the step in Keycloak's network namespace, with edu-keycloak's environment
@@ -121,21 +121,23 @@ run_keycloak_scope() {
 }
 
 keycloak_login_hint() {
-    echo "    KEYCLOAK_ADMIN und KEYCLOAK_ADMIN_PASSWORD in ${DIRECTORY}edulution.env müssen einem Admin des Master-Realms"
+    echo "    KEYCLOAK_ADMIN und KEYCLOAK_ADMIN_PASSWORD in ${DIRECTORY}edulution.env (oder docker-compose.override.yml)"
+    echo "    müssen einem Admin des Master-Realms"
     echo "    gehören, der sich über admin-cli mit Passwort anmelden darf. Keycloak 26 behandelt diesen Zugang als"
     echo "    vorläufigen Admin; wurde er gelöscht oder sein Passwort geändert, einen gültigen Admin eintragen."
 }
 
 keycloak_manual_hint() {
-    echo "    Oder von Hand in der Admin-Konsole: Realm edulution > Clients > edu-api und edu-mailcow-sync >"
-    echo "    Client scopes > Add client scope > kc-admin-api als Default hinzufügen."
+    echo "    In der Admin-Konsole: Realm edulution > Clients > edu-api und edu-mailcow-sync > Client scopes >"
+    echo "    Add client scope > kc-admin-api als Default hinzufügen."
 }
 
 # Before a restart that may migrate Keycloak to 26.8.2: the scope step afterwards needs the admin login, so it is
 # checked while the old Keycloak still runs. Only a refused login stops the restart; the step reports anything else.
 keycloak_login_check() {
     local container rc=0 err
-    container=$(keycloak_container)
+    # If Compose fails here, the restart right after reports it.
+    container=$(keycloak_container) || container=""
     [[ -n "$container" ]] || return 0
     err=$(run_keycloak_scope "$container" --login-only --wait 60 2>&1 >/dev/null) || rc=$?
     [[ $rc -eq 7 ]] || return 0
@@ -153,7 +155,11 @@ keycloak_login_check() {
 # failed step makes up for it.
 keycloak_scope() {
     local container rc=0 err
-    container=$(keycloak_container)
+    if ! container=$(keycloak_container); then
+        echo "[!] docker compose ps konnte den Keycloak-Container nicht ermitteln, edu-api und edu-mailcow-sync"
+        echo "    erhalten den Client-Scope kc-admin-api nicht. Ein erneuter Aufruf des Updates versucht es noch einmal."
+        exit 1
+    fi
     if [[ -z "$container" ]]; then
         echo "Keycloak läuft nicht; edu-api und edu-mailcow-sync erhalten den Client-Scope kc-admin-api beim nächsten"
         echo "Aufruf des Updates, während Keycloak läuft."
@@ -168,13 +174,15 @@ keycloak_scope() {
             echo "[!] edu-api und edu-mailcow-sync konnten den Client-Scope kc-admin-api nicht erhalten, ohne ihn antwortet"
             echo "    die Admin-API von Keycloak mit 401."
             keycloak_login_hint
-            echo "    Danach das Update erneut aufrufen."
+            echo "    Danach das Update erneut aufrufen. Die Dienste lassen sich vorher schon von Hand freischalten,"
+            echo "    weitere Updates brauchen aber trotzdem einen gültigen Admin."
             keycloak_manual_hint
             exit 7
             ;;
         *)
             echo "[!] edu-api und edu-mailcow-sync konnten den Client-Scope kc-admin-api in Keycloak nicht erhalten"
-            echo "    (Code ${rc}). Ohne ihn antwortet die Admin-API mit 401. Ein erneuter Aufruf des Updates versucht es noch einmal."
+            echo "    (Code ${rc}). Ohne ihn antwortet die Admin-API mit 401. Ein erneuter Aufruf des Updates versucht es noch"
+            echo "    einmal, oder von Hand:"
             keycloak_manual_hint
             exit 1
             ;;
