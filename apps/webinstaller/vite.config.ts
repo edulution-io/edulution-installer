@@ -53,6 +53,8 @@ export default defineConfig({
   },
 
   build: {
+    // Vite 5's default; later majors raised it past browsers the installer still supports.
+    target: ['es2020', 'edge88', 'firefox78', 'chrome87', 'safari14'],
     outDir: '../../dist/apps/webinstaller',
     emptyOutDir: true,
     reportCompressedSize: true,
