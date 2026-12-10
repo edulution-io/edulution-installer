@@ -46,7 +46,7 @@ Keep local changes in `docker-compose.override.yml`, not in `docker-compose.yml`
 | 4 | Files changed since the check |
 | 5 | Downgrade refused: the installation is newer than the target release (`--check` reports it before anything runs; pick the release with `--version`) |
 | 6 | edu-api does not get both `MONGODB_USERNAME` and `MONGODB_PASSWORD` with a value (as `docker compose config` resolves them from `edulution.env` and `docker-compose.override.yml`), while the update or the restart would start the database with access control; create a database user and enter it first |
-| 7 | The Keycloak admin credentials (`KEYCLOAK_ADMIN`, `KEYCLOAK_ADMIN_PASSWORD`) do not log in to the master realm, which the Keycloak client scope step needs while `edu-api` or `edu-mailcow-sync` lacks the scope; enter a working admin of the master realm, or assign the scope by hand |
+| 7 | The Keycloak admin credentials (`KEYCLOAK_ADMIN`, `KEYCLOAK_ADMIN_PASSWORD`) do not log in to the master realm, which the Keycloak client scope step needs while `edu-api` or `edu-mailcow-sync` lacks the scope; enter a working admin of the master realm, or assign the scope by hand (enough only while both client secrets are in `edulution.env`; installations from before January 2025 lack `KEYCLOAK_EDU_MAILCOW_SYNC_SECRET`) |
 
 Any other non-zero code (for example Docker's 125 to 127) means the update container could not be started.
 
