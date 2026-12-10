@@ -4,7 +4,8 @@ Since Keycloak 26.8.2 the Admin REST API accepts only tokens that carry the scop
 migration of 26.8.2 creates the scope in every realm but assigns it to admin-cli and
 security-admin-console only. Both service clients read users and groups over the Admin API, so without
 the scope every call answers 401. A fresh installation gets it from the realm template; the realm of an
-existing installation is not imported again, so update.sh runs this after the restart.
+existing installation is not imported again, so update.sh runs this on every run that may restart the
+services, and checks the admin login before a restart.
 """
 
 import json
@@ -29,6 +30,10 @@ class KeycloakError(Exception):
     pass
 
 
+class KeycloakLoginError(KeycloakError):
+    """The master realm refuses the admin credentials."""
+
+
 class _Admin:
     def __init__(self, base: str, timeout: float):
         # urllib also opens file:// and ftp:// URLs; only Keycloak over HTTP is meant here.
@@ -37,6 +42,8 @@ class _Admin:
         self.base = base.rstrip("/")
         self.timeout = timeout
         self.token = None
+        # Keycloak is reached in its own network namespace; a proxy the Docker CLI hands in must not catch it.
+        self.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
     def _request(
         self, method: str, path: str, data: bytes | None = None, headers: dict | None = None
@@ -45,8 +52,7 @@ class _Admin:
         if self.token:
             request.add_header("Authorization", f"Bearer {self.token}")
         # The scheme is checked in __init__, the paths are fixed.
-        # nosemgrep: python.lang.security.audit.dynamic-urllib-use-detected.dynamic-urllib-use-detected
-        with urllib.request.urlopen(request, timeout=self.timeout) as response:
+        with self.opener.open(request, timeout=self.timeout) as response:
             body = response.read()
         return json.loads(body) if body else None
 
@@ -54,12 +60,20 @@ class _Admin:
         form = urllib.parse.urlencode(
             {"grant_type": "password", "client_id": "admin-cli", "username": user, "password": password}
         ).encode()
-        answer = self._request(
-            "POST",
-            "/realms/master/protocol/openid-connect/token",
-            form,
-            {"Content-Type": "application/x-www-form-urlencoded"},
-        )
+        try:
+            answer = self._request(
+                "POST",
+                "/realms/master/protocol/openid-connect/token",
+                form,
+                {"Content-Type": "application/x-www-form-urlencoded"},
+            )
+        except urllib.error.HTTPError as err:
+            # 401 for wrong credentials, 400 for a disabled user or a client without the password grant.
+            if err.code in (400, 401):
+                raise KeycloakLoginError(
+                    f"Keycloak lehnt die Anmeldung von {user} am Master-Realm ab (HTTP {err.code})."
+                ) from None
+            raise
         self.token = answer["access_token"]
 
     def get(self, path: str) -> Any:
@@ -82,7 +96,10 @@ def _wait(admin: _Admin, wait_seconds: float, interval: float) -> None:
         time.sleep(interval)
 
 
-def _credentials(root: Path) -> tuple[str, str]:
+def _credentials(root: Path, service_env: dict[str, str] | None) -> tuple[str, str]:
+    # Compose's view of edu-keycloak resolves references between variables, which edulution.env alone does not.
+    if service_env and service_env.get("KEYCLOAK_ADMIN") and service_env.get("KEYCLOAK_ADMIN_PASSWORD"):
+        return service_env["KEYCLOAK_ADMIN"], service_env["KEYCLOAK_ADMIN_PASSWORD"]
     env = EnvFile.parse((root / ENV).read_bytes().decode("utf-8"))
     user, password = env.get("KEYCLOAK_ADMIN"), env.get("KEYCLOAK_ADMIN_PASSWORD")
     if not user or not password:
@@ -94,16 +111,23 @@ def assign_admin_api_scope(
     root: Path,
     base: str = DEFAULT_URL,
     *,
+    service_env: dict[str, str] | None = None,
+    login_only: bool = False,
     wait_seconds: float = 300,
     interval: float = 3,
     timeout: float = 30,
 ) -> list[str]:
-    """Assign the scope as a default scope to the clients that lack it; return their client IDs."""
-    user, password = _credentials(root)
+    """Assign the scope as a default scope to the clients that lack it; return their client IDs.
+
+    With login_only, only check that the admin credentials log in, before a restart migrates Keycloak.
+    """
+    user, password = _credentials(root, service_env)
     admin = _Admin(base, timeout)
     _wait(admin, wait_seconds, interval)
     try:
         admin.login(user, password)
+        if login_only:
+            return []
         realm = f"/admin/realms/{REALM}"
         scope = next((s for s in admin.get(f"{realm}/client-scopes") if s.get("name") == SCOPE), None)
         if scope is None:

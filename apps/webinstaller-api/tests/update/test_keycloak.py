@@ -7,7 +7,7 @@ import pytest
 
 from update.__main__ import main
 from update.installation import ENV
-from update.keycloak import KeycloakError, assign_admin_api_scope
+from update.keycloak import KeycloakError, KeycloakLoginError, assign_admin_api_scope
 
 SCOPE_ID = "scope-1"
 ENV_TEXT = "KEYCLOAK_ADMIN=admin\nKEYCLOAK_ADMIN_PASSWORD='p#w'\n"
@@ -26,6 +26,7 @@ class FakeKeycloak:
         self.login_form: dict = {}
         self.url = ""
         self.fail = {}
+        self.login_status = 200
 
 
 @pytest.fixture
@@ -70,6 +71,8 @@ def keycloak():
             length = int(self.headers.get("Content-Length", 0))
             state.login_form = urllib.parse.parse_qs(self.rfile.read(length).decode())
             if self.path == "/auth/realms/master/protocol/openid-connect/token":
+                if state.login_status != 200:
+                    return self._send(state.login_status, {"error": "invalid_grant"})
                 return self._send(200, {"access_token": "t0ken"})
             return self._send(404)
 
@@ -171,3 +174,54 @@ def test_cli_error_exits_1(keycloak, root, capsys):
     keycloak.fail["/auth/admin/realms/edulution/client-scopes"] = 500
     assert main(["--dir", str(root), "keycloak-scope", "--url", keycloak.url]) == 1
     assert "500" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("status", [400, 401])
+def test_refused_login_is_its_own_error(keycloak, root, status):
+    keycloak.login_status = status
+    with pytest.raises(KeycloakLoginError, match=f"admin am Master-Realm ab \\(HTTP {status}\\)"):
+        assign_admin_api_scope(root, keycloak.url)
+    assert keycloak.puts == []
+
+
+def test_login_only_changes_nothing(keycloak, root):
+    assert assign_admin_api_scope(root, keycloak.url, login_only=True) == []
+    assert keycloak.login_form["username"] == ["admin"]
+    assert keycloak.puts == []
+
+
+def test_credentials_as_compose_resolves_them(keycloak, root):
+    (root / ENV).write_text("KEYCLOAK_ADMIN=admin\nKEYCLOAK_ADMIN_PASSWORD=${SECRET}\n", encoding="utf-8")
+    env = {"KEYCLOAK_ADMIN": "boss", "KEYCLOAK_ADMIN_PASSWORD": "resolved"}
+    assign_admin_api_scope(root, keycloak.url, service_env=env)
+    assert keycloak.login_form["username"] == ["boss"]
+    assert keycloak.login_form["password"] == ["resolved"]
+
+
+def test_env_file_when_compose_names_no_credentials(keycloak, root):
+    assign_admin_api_scope(root, keycloak.url, service_env={"KC_DB": "postgres"})
+    assert keycloak.login_form["password"] == ["p#w"]
+
+
+def test_proxy_settings_are_ignored(keycloak, root, monkeypatch):
+    # A proxy that does not exist: the call to Keycloak must not go through it.
+    for name in ("HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy"):
+        monkeypatch.setenv(name, "http://127.0.0.1:9")
+    monkeypatch.delenv("NO_PROXY", raising=False)
+    monkeypatch.delenv("no_proxy", raising=False)
+    assert assign_admin_api_scope(root, keycloak.url, wait_seconds=0) == ["edu-api", "edu-mailcow-sync"]
+
+
+def test_cli_refused_login_exits_7(keycloak, root, capsys):
+    keycloak.login_status = 401
+    assert main(["--dir", str(root), "keycloak-scope", "--url", keycloak.url, "--login-only"]) == 7
+    assert "Master-Realm" in capsys.readouterr().err
+
+
+def test_cli_reads_the_resolved_config_of_keycloak(keycloak, root, tmp_path, monkeypatch):
+    config = tmp_path / "resolved.json"
+    services = {"edu-keycloak": {"environment": {"KEYCLOAK_ADMIN": "boss", "KEYCLOAK_ADMIN_PASSWORD": "resolved"}}}
+    config.write_text(json.dumps({"services": services}), encoding="utf-8")
+    monkeypatch.setenv("EDULUTION_UPDATE_RESOLVED_CONFIG", str(config))
+    assert main(["--dir", str(root), "keycloak-scope", "--url", keycloak.url, "--login-only", "--wait", "0"]) == 0
+    assert keycloak.login_form["password"] == ["resolved"]

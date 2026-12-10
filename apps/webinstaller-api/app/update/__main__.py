@@ -7,7 +7,7 @@ from pathlib import Path
 from update.drift import DB_CREDENTIALS_MESSAGE, check, db_credentials_missing, exit_code, fingerprint, to_json
 from update.installation import COMPOSE
 from update.keycloak import DEFAULT_URL as KEYCLOAK_URL
-from update.keycloak import SCOPE, KeycloakError, assign_admin_api_scope
+from update.keycloak import SCOPE, KeycloakError, KeycloakLoginError, assign_admin_api_scope
 from update.migrations import MIGRATIONS
 from update.runner import UpdateError, apply, init, migrate
 from update.templates import history, target_compose, target_version
@@ -15,6 +15,8 @@ from update.templates import history, target_compose, target_version
 DEFAULT_DIR = "/edulution-ui"
 # Set by update.sh. An environment variable, not an option: images without this check ignore it.
 RESOLVED_CONFIG_ENV = "EDULUTION_UPDATE_RESOLVED_CONFIG"
+# The admin credentials of the master realm do not log in.
+KEYCLOAK_LOGIN_EXIT = 7
 
 
 STATUS_DE = {
@@ -67,13 +69,13 @@ def _summary(outcome) -> None:
         print("Ein Update der Installation steht noch aus.")
 
 
-def _service_env() -> dict[str, str] | None:
-    """edu-api's environment from `docker compose config --format json`, which update.sh passes."""
+def _service_env(service: str = "edu-api") -> dict[str, str] | None:
+    """A service's environment from `docker compose config --format json`, which update.sh passes."""
     path = os.environ.get(RESOLVED_CONFIG_ENV)
     if not path:
         return None
     try:
-        env = json.loads(Path(path).read_text(encoding="utf-8"))["services"]["edu-api"].get("environment") or {}
+        env = json.loads(Path(path).read_text(encoding="utf-8"))["services"][service].get("environment") or {}
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
         return None
     if isinstance(env, list):
@@ -114,7 +116,16 @@ def _run(args) -> int:
         return 0
     if args.command == "keycloak-scope":
         try:
-            assigned = assign_admin_api_scope(root, args.url)
+            assigned = assign_admin_api_scope(
+                root,
+                args.url,
+                service_env=_service_env("edu-keycloak"),
+                login_only=args.login_only,
+                wait_seconds=args.wait,
+            )
+        except KeycloakLoginError as err:
+            print(str(err), file=sys.stderr)
+            return KEYCLOAK_LOGIN_EXIT
         except KeycloakError as err:
             print(str(err), file=sys.stderr)
             return 1
@@ -183,6 +194,8 @@ def _parser() -> argparse.ArgumentParser:
         "keycloak-scope", help="update.sh: edu-api und edu-mailcow-sync den Admin-API-Scope von Keycloak geben"
     )
     p.add_argument("--url", default=KEYCLOAK_URL, help="Keycloak inklusive /auth")
+    p.add_argument("--login-only", action="store_true", help="update.sh: nur die Admin-Anmeldung prüfen")
+    p.add_argument("--wait", type=float, default=300, help="Sekunden, die auf Keycloak gewartet wird")
     return parser
 
 
