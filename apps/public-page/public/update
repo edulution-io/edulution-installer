@@ -89,8 +89,9 @@ run_update() {
     run_image "$EDULUTION_INSTALLER_IMAGE" "$@"
 }
 
+# A restart by hand would skip the Keycloak scope step, so the hint is another run of the update.
 restart_hint() {
-    echo "    docker compose --project-directory ${DIRECTORY} pull && docker compose --project-directory ${DIRECTORY} up -d && rm -f ${RESTART_PENDING}"
+    echo "    curl -fsSL https://get.edulution.io/update | sudo bash"
 }
 
 restart_services() {
@@ -104,25 +105,77 @@ restart_services() {
     rm -f "$RESTART_PENDING"
 }
 
-keycloak_scope_hint() {
-    echo "    docker run --rm --network container:edulution-keycloak -v ${DIRECTORY}:/edulution-ui:ro ${EDULUTION_INSTALLER_IMAGE} python -m update keycloak-scope"
+# The running edu-keycloak container, found through Compose so that a changed container_name is followed.
+keycloak_container() {
+    docker compose --project-directory "$DIRECTORY" ps -q edu-keycloak 2>/dev/null | head -n 1
+}
+
+# run_keycloak_scope <container> <args...>: the step in Keycloak's network namespace, with edu-keycloak's environment
+# as Compose resolves it. An image without the step, or without one of its options, answers 2.
+run_keycloak_scope() {
+    local container=$1
+    shift
+    resolve_config
+    docker run --rm --network "container:${container}" -v "${DIRECTORY}:/edulution-ui:ro" "${UPDATE_ENV[@]}" \
+        "$EDULUTION_INSTALLER_IMAGE" python -m update keycloak-scope "$@"
+}
+
+keycloak_login_hint() {
+    echo "    KEYCLOAK_ADMIN und KEYCLOAK_ADMIN_PASSWORD in ${DIRECTORY}edulution.env müssen einem Admin des Master-Realms"
+    echo "    gehören, der sich über admin-cli mit Passwort anmelden darf. Keycloak 26 behandelt diesen Zugang als"
+    echo "    vorläufigen Admin; wurde er gelöscht oder sein Passwort geändert, einen gültigen Admin eintragen."
+}
+
+keycloak_manual_hint() {
+    echo "    Oder von Hand in der Admin-Konsole: Realm edulution > Clients > edu-api und edu-mailcow-sync >"
+    echo "    Client scopes > Add client scope > kc-admin-api als Default hinzufügen."
+}
+
+# Before a restart that may migrate Keycloak to 26.8.2: the scope step afterwards needs the admin login, so it is
+# checked while the old Keycloak still runs. Only a refused login stops the restart; the step reports anything else.
+keycloak_login_check() {
+    local container rc=0 err
+    container=$(keycloak_container)
+    [[ -n "$container" ]] || return 0
+    err=$(run_keycloak_scope "$container" --login-only --wait 60 2>&1 >/dev/null) || rc=$?
+    [[ $rc -eq 7 ]] || return 0
+    echo "$err"
+    echo "[!] Die Anmeldung an Keycloak schlägt fehl, der Neustart wird nicht ausgeführt. Nach dem Neustart"
+    echo "    brauchen edu-api und edu-mailcow-sync den Client-Scope kc-admin-api, den das Update mit diesem Zugang setzt."
+    keycloak_login_hint
+    echo "    Danach das Update erneut aufrufen."
+    exit 7
 }
 
 # Keycloak 26.8.2 lets only tokens with the client scope kc-admin-api into its Admin REST API. Its migration gives the
-# scope to its own clients only, so edu-api and edu-mailcow-sync of an existing realm get it here, in Keycloak's network
-# namespace. The restart has just started the release of EDULUTION_INSTALLER_IMAGE; an image without the step answers 2.
+# scope to its own clients only, so edu-api and edu-mailcow-sync of an existing realm get it here. Run on every update
+# that is not --check or --compose-only: a second run changes nothing, and one after a restart by other means or a
+# failed step makes up for it.
 keycloak_scope() {
-    local rc=0 err
-    err=$(docker run --rm --network container:edulution-keycloak -v "${DIRECTORY}:/edulution-ui:ro" \
-        "$EDULUTION_INSTALLER_IMAGE" python -m update keycloak-scope 2>&1 >&4) || rc=$?
+    local container rc=0 err
+    container=$(keycloak_container)
+    if [[ -z "$container" ]]; then
+        echo "Keycloak läuft nicht; edu-api und edu-mailcow-sync erhalten den Client-Scope kc-admin-api beim nächsten"
+        echo "Aufruf des Updates, während Keycloak läuft."
+        return 0
+    fi
+    err=$(run_keycloak_scope "$container" 2>&1 >&4) || rc=$?
     # 2 is the usage error of an image without the step, whose message is of no use here.
     [[ $rc -eq 2 || -z "$err" ]] || echo "$err"
     case $rc in
         0 | 2) ;;
+        7)
+            echo "[!] edu-api und edu-mailcow-sync konnten den Client-Scope kc-admin-api nicht erhalten, ohne ihn antwortet"
+            echo "    die Admin-API von Keycloak mit 401."
+            keycloak_login_hint
+            echo "    Danach das Update erneut aufrufen."
+            keycloak_manual_hint
+            exit 7
+            ;;
         *)
-            echo "[!] Die Dienste laufen, aber edu-api und edu-mailcow-sync konnten den Client-Scope kc-admin-api in"
-            echo "    Keycloak nicht erhalten (Code ${rc}). Ohne ihn antwortet die Admin-API mit 401. Erneut versuchen mit:"
-            keycloak_scope_hint
+            echo "[!] edu-api und edu-mailcow-sync konnten den Client-Scope kc-admin-api in Keycloak nicht erhalten"
+            echo "    (Code ${rc}). Ohne ihn antwortet die Admin-API mit 401. Ein erneuter Aufruf des Updates versucht es noch einmal."
+            keycloak_manual_hint
             exit 1
             ;;
     esac
@@ -353,11 +406,13 @@ main() {
             if [[ -z "$MIGRATION" ]]; then
                 if [[ ! -e "$RESTART_PENDING" ]]; then
                     echo "Die Installation ist aktuell, es gibt nichts zu tun."
+                    [[ $COMPOSE_ONLY -eq 1 ]] || keycloak_scope
                 elif [[ $COMPOSE_ONLY -eq 1 ]]; then
                     echo "Die Dateien sind aktuell; der Neustart der Dienste steht noch aus:"
                     restart_hint
                 else
                     check_before_restart
+                    keycloak_login_check
                     echo "Die Dateien sind aktuell; der Neustart der Dienste nach dem letzten Update wird nachgeholt."
                     restart_services
                     keycloak_scope
@@ -457,6 +512,7 @@ main() {
 
     # Also after an update that only set the version header: what the restart starts is checked here.
     check_before_restart
+    keycloak_login_check
     restart_services
     keycloak_scope
     if [[ -n "$MIGRATION" ]]; then
