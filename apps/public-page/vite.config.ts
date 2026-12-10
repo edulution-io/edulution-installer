@@ -6,7 +6,7 @@ import { resolve } from 'path';
 import thirdPartyLicenses from '../../tools/thirdPartyLicenses';
 
 export default defineConfig({
-  root: __dirname,
+  root: import.meta.dirname,
   cacheDir: '../../node_modules/.vite/apps/public-page',
 
   plugins: [
@@ -16,8 +16,9 @@ export default defineConfig({
     viteStaticCopy({
       targets: [
         {
-          src: resolve(__dirname, '../../assets/img/*'),
+          src: resolve(import.meta.dirname, '../../assets/img/*'),
           dest: 'img',
+          rename: { stripBase: true },
         },
       ],
     }),
@@ -25,7 +26,7 @@ export default defineConfig({
 
   resolve: {
     alias: {
-      '@shared-ui': resolve(__dirname, '../../libs/shared-ui/src'),
+      '@shared-ui': resolve(import.meta.dirname, '../../libs/shared-ui/src'),
     },
   },
 
@@ -40,6 +41,8 @@ export default defineConfig({
   },
 
   build: {
+    // Vite 5's default; later majors raised it past browsers the installer still supports.
+    target: ['es2020', 'edge88', 'firefox78', 'chrome87', 'safari14'],
     outDir: '../../dist/apps/public-page',
     emptyOutDir: true,
     reportCompressedSize: true,
