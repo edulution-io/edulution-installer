@@ -5,7 +5,8 @@ migration of 26.8.2 creates the scope in every realm but assigns it to admin-cli
 security-admin-console only. Both service clients read users and groups over the Admin API, so without
 the scope every call answers 401. A fresh installation gets it from the realm template; the realm of an
 existing installation is not imported again, so update.sh runs this on every run that may restart the
-services, and checks the admin login before a restart.
+services, and checks the admin login before a restart. Once the token of both service accounts carries the
+scope, the step is done without the admin login, so a replaced bootstrap admin stops no later update.
 """
 
 import json
@@ -13,6 +14,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -21,7 +23,8 @@ from update.installation import ENV
 
 SCOPE = "kc-admin-api"
 REALM = "edulution"
-CLIENTS = ("edu-api", "edu-mailcow-sync")
+# Each service client with the variable in edulution.env that holds its secret.
+CLIENTS = {"edu-api": "KEYCLOAK_EDU_API_CLIENT_SECRET", "edu-mailcow-sync": "KEYCLOAK_EDU_MAILCOW_SYNC_SECRET"}
 # Keycloak's own port, reached from a container in its network namespace.
 DEFAULT_URL = "http://localhost:8080/auth"
 
@@ -76,6 +79,18 @@ class _Admin:
             raise
         self.token = answer["access_token"]
 
+    def granted_scopes(self, client_id: str, secret: str) -> set[str]:
+        form = urllib.parse.urlencode(
+            {"grant_type": "client_credentials", "client_id": client_id, "client_secret": secret}
+        ).encode()
+        answer = self._request(
+            "POST",
+            f"/realms/{REALM}/protocol/openid-connect/token",
+            form,
+            {"Content-Type": "application/x-www-form-urlencoded"},
+        )
+        return set(answer.get("scope", "").split()) if isinstance(answer, dict) else set()
+
     def get(self, path: str) -> Any:
         return self._request("GET", path)
 
@@ -96,11 +111,24 @@ def _wait(admin: _Admin, wait_seconds: float, interval: float) -> None:
         time.sleep(interval)
 
 
-def _credentials(root: Path, service_env: dict[str, str] | None) -> tuple[str, str]:
+def _scope_in_place(admin: _Admin, setting: Callable[[str], str | None]) -> bool:
+    # A client-credentials token lists the default scopes of its client; no admin access is needed to read them.
+    for client_id, variable in CLIENTS.items():
+        secret = setting(variable)
+        if not secret:
+            return False
+        try:
+            if SCOPE not in admin.granted_scopes(client_id, secret):
+                return False
+        except (urllib.error.URLError, OSError, ValueError, AttributeError):
+            return False
+    return True
+
+
+def _credentials(env: EnvFile, service_env: dict[str, str]) -> tuple[str, str]:
     # Compose's view of edu-keycloak resolves references between variables, which edulution.env alone does not.
-    if service_env and service_env.get("KEYCLOAK_ADMIN") and service_env.get("KEYCLOAK_ADMIN_PASSWORD"):
+    if service_env.get("KEYCLOAK_ADMIN") and service_env.get("KEYCLOAK_ADMIN_PASSWORD"):
         return service_env["KEYCLOAK_ADMIN"], service_env["KEYCLOAK_ADMIN_PASSWORD"]
-    env = EnvFile.parse((root / ENV).read_bytes().decode("utf-8"))
     user, password = env.get("KEYCLOAK_ADMIN"), env.get("KEYCLOAK_ADMIN_PASSWORD")
     if not user or not password:
         raise KeycloakError(f"KEYCLOAK_ADMIN und KEYCLOAK_ADMIN_PASSWORD fehlen in {ENV}.")
@@ -120,10 +148,18 @@ def assign_admin_api_scope(
     """Assign the scope as a default scope to the clients that lack it; return their client IDs.
 
     With login_only, only check that the admin credentials log in, before a restart migrates Keycloak.
+    Neither logs in while both service accounts already get the scope.
     """
-    user, password = _credentials(root, service_env)
     admin = _Admin(base, timeout)
     _wait(admin, wait_seconds, interval)
+    service_env = service_env or {}
+    try:
+        env = EnvFile.parse((root / ENV).read_bytes().decode("utf-8"))
+    except OSError:
+        env = EnvFile.parse("")
+    if _scope_in_place(admin, lambda name: service_env.get(name) or env.get(name)):
+        return []
+    user, password = _credentials(env, service_env)
     try:
         admin.login(user, password)
         if login_only:

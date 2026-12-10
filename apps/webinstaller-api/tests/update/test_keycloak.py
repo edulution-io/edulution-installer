@@ -10,7 +10,10 @@ from update.installation import ENV
 from update.keycloak import KeycloakError, KeycloakLoginError, assign_admin_api_scope
 
 SCOPE_ID = "scope-1"
-ENV_TEXT = "KEYCLOAK_ADMIN=admin\nKEYCLOAK_ADMIN_PASSWORD='p#w'\n"
+ENV_TEXT = (
+    "KEYCLOAK_ADMIN=admin\nKEYCLOAK_ADMIN_PASSWORD='p#w'\n"
+    "KEYCLOAK_EDU_API_CLIENT_SECRET=s-api\nKEYCLOAK_EDU_MAILCOW_SYNC_SECRET=s-mail\n"
+)
 
 
 class FakeKeycloak:
@@ -27,6 +30,9 @@ class FakeKeycloak:
         self.url = ""
         self.fail = {}
         self.login_status = 200
+        self.secrets = {"edu-api": "s-api", "edu-mailcow-sync": "s-mail"}
+        self.probes = []
+        self.logins = 0
 
 
 @pytest.fixture
@@ -69,8 +75,19 @@ def keycloak():
 
         def do_POST(self):
             length = int(self.headers.get("Content-Length", 0))
-            state.login_form = urllib.parse.parse_qs(self.rfile.read(length).decode())
+            form = urllib.parse.parse_qs(self.rfile.read(length).decode())
+            if self.path == "/auth/realms/edulution/protocol/openid-connect/token":
+                # A client-credentials token names the default scopes of its client.
+                client_id = form["client_id"][0]
+                state.probes.append(client_id)
+                if state.secrets.get(client_id) != form["client_secret"][0]:
+                    return self._send(401, {"error": "invalid_client"})
+                names = {s["id"]: s["name"] for s in state.scopes}
+                granted = [names[s["id"]] for s in state.defaults[state.clients[client_id]]]
+                return self._send(200, {"access_token": "sa", "scope": " ".join(granted)})
+            state.login_form = form
             if self.path == "/auth/realms/master/protocol/openid-connect/token":
+                state.logins += 1
                 if state.login_status != 200:
                     return self._send(state.login_status, {"error": "invalid_grant"})
                 return self._send(200, {"access_token": "t0ken"})
@@ -117,6 +134,48 @@ def test_second_run_changes_nothing(keycloak, root):
     keycloak.puts.clear()
     assert assign_admin_api_scope(root, keycloak.url) == []
     assert keycloak.puts == []
+
+
+@pytest.mark.parametrize("login_only", [False, True])
+def test_no_admin_login_once_both_service_accounts_get_the_scope(keycloak, root, login_only):
+    assign_admin_api_scope(root, keycloak.url)
+    keycloak.logins = 0
+    # A replaced bootstrap admin no longer stops the update.
+    keycloak.login_status = 401
+    assert assign_admin_api_scope(root, keycloak.url, login_only=login_only) == []
+    assert keycloak.logins == 0
+    assert keycloak.probes[-2:] == ["edu-api", "edu-mailcow-sync"]
+
+
+def test_one_service_account_without_the_scope_needs_the_admin(keycloak, root):
+    keycloak.defaults["c-api"].append({"id": SCOPE_ID})
+    assert assign_admin_api_scope(root, keycloak.url) == ["edu-mailcow-sync"]
+    assert keycloak.logins == 1
+
+
+@pytest.mark.parametrize(
+    "env_text",
+    [
+        ENV_TEXT.replace("s-mail", "wrong"),
+        "KEYCLOAK_ADMIN=admin\nKEYCLOAK_ADMIN_PASSWORD=pw\nKEYCLOAK_EDU_API_CLIENT_SECRET=s-api\n",
+    ],
+    ids=["wrong secret", "missing secret"],
+)
+def test_without_a_working_secret_the_admin_decides(keycloak, root, env_text):
+    assign_admin_api_scope(root, keycloak.url)
+    (root / ENV).write_text(env_text, encoding="utf-8")
+    keycloak.logins = 0
+    assert assign_admin_api_scope(root, keycloak.url) == []
+    assert keycloak.logins == 1
+
+
+def test_secrets_as_compose_resolves_them(keycloak, root):
+    assign_admin_api_scope(root, keycloak.url)
+    (root / ENV).write_text("KEYCLOAK_EDU_API_CLIENT_SECRET=${REF}\n", encoding="utf-8")
+    env = {"KEYCLOAK_EDU_API_CLIENT_SECRET": "s-api", "KEYCLOAK_EDU_MAILCOW_SYNC_SECRET": "s-mail"}
+    keycloak.logins = 0
+    assert assign_admin_api_scope(root, keycloak.url, service_env=env) == []
+    assert keycloak.logins == 0
 
 
 def test_keycloak_before_26_8_2_has_no_scope(keycloak, root):

@@ -174,8 +174,8 @@ keycloak_scope() {
             echo "[!] edu-api und edu-mailcow-sync konnten den Client-Scope kc-admin-api nicht erhalten, ohne ihn antwortet"
             echo "    die Admin-API von Keycloak mit 401."
             keycloak_login_hint
-            echo "    Danach das Update erneut aufrufen. Die Dienste lassen sich vorher schon von Hand freischalten,"
-            echo "    weitere Updates brauchen aber trotzdem einen gültigen Admin."
+            echo "    Danach das Update erneut aufrufen, oder den Scope von Hand zuweisen; sobald beide Dienste ihn haben,"
+            echo "    braucht das Update den Admin nicht mehr:"
             keycloak_manual_hint
             exit 7
             ;;
