@@ -3,10 +3,10 @@ import react from '@vitejs/plugin-react';
 import { nxViteTsPaths } from '@nx/vite/plugins/nx-tsconfig-paths.plugin';
 import { viteStaticCopy } from 'vite-plugin-static-copy';
 import { resolve } from 'path';
-import thirdPartyLicenses from '../../tools/thirdPartyLicenses';
+import thirdPartyLicenses from '../../tools/thirdPartyLicenses.ts';
 
 export default defineConfig({
-  root: __dirname,
+  root: import.meta.dirname,
   cacheDir: '../../node_modules/.vite/apps/public-page',
 
   plugins: [
@@ -16,8 +16,9 @@ export default defineConfig({
     viteStaticCopy({
       targets: [
         {
-          src: resolve(__dirname, '../../assets/img/*'),
+          src: resolve(import.meta.dirname, '../../assets/img/*'),
           dest: 'img',
+          rename: { stripBase: true },
         },
       ],
     }),
@@ -25,7 +26,7 @@ export default defineConfig({
 
   resolve: {
     alias: {
-      '@shared-ui': resolve(__dirname, '../../libs/shared-ui/src'),
+      '@shared-ui': resolve(import.meta.dirname, '../../libs/shared-ui/src'),
     },
   },
 
