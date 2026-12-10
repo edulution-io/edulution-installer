@@ -754,6 +754,7 @@
       "defaultClientScopes": [
         "web-origins",
         "acr",
+        "kc-admin-api",
         "roles",
         "profile",
         "basic",
@@ -857,6 +858,7 @@
       "defaultClientScopes": [
         "web-origins",
         "acr",
+        "kc-admin-api",
         "school",
         "roles",
         "profile",
@@ -1038,6 +1040,30 @@
     }
   ],
   "clientScopes": [
+    {
+      "id": "3b6618f0-e49c-4414-8e87-dbdef331f868",
+      "name": "kc-admin-api",
+      "description": "Grants access to the Keycloak Admin REST API by adding its required audience to the token",
+      "protocol": "openid-connect",
+      "attributes": {
+        "include.in.token.scope": "true",
+        "display.on.consent.screen": "false"
+      },
+      "protocolMappers": [
+        {
+          "id": "3ff4281b-3cd3-4424-b1cb-e41dd04b0056",
+          "name": "admin-api-audience",
+          "protocol": "openid-connect",
+          "protocolMapper": "oidc-admin-api-audience-mapper",
+          "consentRequired": false,
+          "config": {
+            "lightweight.claim": "true",
+            "introspection.token.claim": "true",
+            "access.token.claim": "true"
+          }
+        }
+      ]
+    },
     {
       "id": "d3b3b170-9d4c-4912-871d-f72f4d3f6632",
       "name": "group-membership",

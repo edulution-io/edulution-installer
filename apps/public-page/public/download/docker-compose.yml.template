@@ -154,7 +154,7 @@ services:
       start_period: 10s
     
   edu-keycloak:
-    image: quay.io/keycloak/keycloak:26.7.3
+    image: quay.io/keycloak/keycloak:26.8.2
     container_name: edulution-keycloak
     restart: always
     command:

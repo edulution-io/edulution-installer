@@ -18,6 +18,16 @@ if [[ $1 == compose && " $* " == *" config "* ]]; then
     echo '{"services": {"edu-api": {"environment": {}}}}'
     exit 0
 fi
+# Looking up the Keycloak container is logged apart as well.
+if [[ $1 == compose && " $* " == *" ps -q edu-keycloak "* ]]; then
+    echo "$*" >> "$STUB_LOG.ps"
+    if [[ -n "${STUB_PS_RC:-}" ]]; then
+        echo "service \"edu-keycloak\" has neither an image nor a build context" >&2
+        exit "$STUB_PS_RC"
+    fi
+    [[ -n "${STUB_KEYCLOAK_DOWN:-}" ]] || echo "${STUB_KEYCLOAK_ID:-kc1}"
+    exit 0
+fi
 echo "$*" >> "$STUB_LOG"
 case $1 in
     pull)
@@ -64,6 +74,14 @@ case $1 in
                 exit "${STUB_APPLY_RC:-0}"
                 ;;
             migrate) [[ -z "${STUB_MIGRATE_OUT:-}" ]] || echo "$STUB_MIGRATE_OUT"; exit "${STUB_MIGRATE_RC:-0}" ;;
+            keycloak-scope)
+                if [[ ${2:-} == --login-only ]]; then
+                    [[ -z "${STUB_LOGIN_ERR:-}" ]] || echo "$STUB_LOGIN_ERR" >&2
+                    exit "${STUB_LOGIN_RC:-0}"
+                fi
+                [[ -z "${STUB_SCOPE_ERR:-}" ]] || echo "$STUB_SCOPE_ERR" >&2
+                exit "${STUB_SCOPE_RC:-0}"
+                ;;
         esac
         ;;
 esac
@@ -140,7 +158,7 @@ expect_case "answer j applies, pulls and restarts" accepted
 
 compose_only() {
     rc_is 0 && logged "update apply --yes --expect=a:b" && not_logged "compose" && [[ -e $PENDING_FILE ]] \
-        && grep -q "up -d" "$WORK/out"
+        && grep -q "update | sudo bash" "$WORK/out"
 }
 run_wrapper --compose-only --yes
 expect_case "--compose-only --yes skips compose" compose_only
@@ -183,7 +201,7 @@ pending_restart() { rc_is 0 && not_logged "update apply" && logged "compose --pr
 PENDING=1 STUB_CHECK_RC=0 run_wrapper
 expect_case "check 0 with a pending restart restarts without asking" pending_restart
 
-pending_compose_only() { rc_is 0 && not_logged "compose" && [[ -e $PENDING_FILE ]] && grep -q "up -d" "$WORK/out"; }
+pending_compose_only() { rc_is 0 && not_logged "compose" && [[ -e $PENDING_FILE ]] && grep -q "update | sudo bash" "$WORK/out"; }
 PENDING=1 STUB_CHECK_RC=0 run_wrapper --compose-only --yes
 expect_case "check 0 with a pending restart and --compose-only names the commands" pending_compose_only
 
@@ -229,7 +247,7 @@ run_wrapper --yes --compose-only
 expect_case "the container gets the host's local time" localtime
 
 restart_failed() {
-    rc_is 1 && grep -q "docker-compose-backups" "$WORK/out" && grep -q "up -d" "$WORK/out" && [[ -e $PENDING_FILE ]]
+    rc_is 1 && grep -q "docker-compose-backups" "$WORK/out" && grep -q "update | sudo bash" "$WORK/out" && [[ -e $PENDING_FILE ]]
 }
 STUB_COMPOSE_RC=1 run_wrapper --yes
 expect_case "failed restart exits 1 and names the backups" restart_failed
@@ -379,9 +397,9 @@ expect_case "an empty marker from an earlier script uses the script's own releas
 PENDING='2.2.2;x' STUB_CHECK_RC=0 run_stamped --yes
 expect_case "a marker that names no release is ignored" own_version
 
-hint_clears_marker() { grep -q "up -d && rm -f $WORK/dir/.update-restart-pending" "$WORK/out"; }
+hint_runs_update() { grep -q "get.edulution.io/update | sudo bash$" "$WORK/out" && ! grep -q "rm -f" "$WORK/out"; }
 run_stamped --compose-only --yes
-expect_case "the restart hint removes the marker as well" hint_clears_marker
+expect_case "the restart hint is another run of the update" hint_runs_update
 
 names_newer() { follows_recorded && grep -q "Version 2.2.3 ist verfügbar" "$WORK/out"; }
 PENDING=2.2.2 STUB_CHECK_RC=0 run_stamped --yes
@@ -439,10 +457,11 @@ config_seen() {
 
 passes_resolved_config() {
     rc_is 0 && logged "$CONFIG_ENV.* update check$" && logged "$CONFIG_ENV.* update apply --yes --expect=a:b$" \
-        && logged "$CONFIG_ENV.* update restart-check$" && config_seen 3 && no_config_left
+        && logged "$CONFIG_ENV.* update restart-check$" && logged "$CONFIG_ENV.* update keycloak-scope --login-only" \
+        && logged "$CONFIG_ENV.* update keycloak-scope$" && config_seen 5 && no_config_left
 }
 run_wrapper --yes
-expect_case "the resolved Compose config reaches check, apply and the restart check, and is removed" passes_resolved_config
+expect_case "the resolved Compose config reaches check, apply, the restart check and the Keycloak step, and is removed" passes_resolved_config
 
 no_option() { ! grep -q -- "--resolved-config" "$LOG"; }
 no_option_for_old_images() { rc_is 0 && no_option; }
@@ -600,6 +619,76 @@ migrate_recorded() {
 }
 PENDING=2.2.2 STUB_CHECK_RC=30 run_stamped --migration X --yes
 expect_case "--migration with a pending older restart migrates with that release and checks with its own" migrate_recorded
+
+# Keycloak's Admin API scope for the service clients, in the network namespace of the container Compose names.
+line_of() { grep -n -m1 -- "$1" "$LOG" | cut -d: -f1; }
+scope_step() { logged "run --rm --network container:kc1 -v $WORK/dir/:/edulution-ui:ro -e EDULUTION_UPDATE_RESOLVED_CONFIG="; }
+scope_after_restart() {
+    rc_is 0 && scope_step && [[ $(line_of "keycloak-scope$") -gt $(line_of "up -d") ]] \
+        && [[ $(line_of "keycloak-scope --login-only") -lt $(line_of "up -d") ]]
+}
+run_wrapper --yes
+expect_case "the admin login is checked before the restart and the scope step follows it" scope_after_restart
+
+PENDING=1 STUB_CHECK_RC=0 run_wrapper
+expect_case "a pending restart is checked and followed by the Keycloak scope step" scope_after_restart
+
+STUB_KEYCLOAK_ID=other run_wrapper --yes
+expect_case "the Keycloak container comes from Compose" logged "run --rm --network container:other "
+
+no_scope() { rc_is 0 && not_logged "keycloak-scope"; }
+run_wrapper --yes --compose-only
+expect_case "--compose-only skips the Keycloak scope step" no_scope
+STUB_CHECK_RC=0 run_wrapper --yes --compose-only
+expect_case "--compose-only with nothing to do skips the Keycloak scope step" no_scope
+run_wrapper --check
+expect_case "--check skips the Keycloak scope step" not_logged "keycloak-scope"
+
+nothing_scope() { rc_is 0 && logged "keycloak-scope$" && not_logged "keycloak-scope --login-only" && not_logged "up -d"; }
+STUB_CHECK_RC=0 run_wrapper --yes
+expect_case "nothing to do still takes the Keycloak scope step" nothing_scope
+
+keycloak_down() { rc_is 0 && not_logged "keycloak-scope" && grep -q "Keycloak läuft nicht" "$WORK/out"; }
+STUB_KEYCLOAK_DOWN=1 STUB_CHECK_RC=0 run_wrapper --yes
+expect_case "a stopped Keycloak is passed over with a notice" keycloak_down
+down_restart() { rc_is 0 && logged "up -d" && not_logged "keycloak-scope"; }
+STUB_KEYCLOAK_DOWN=1 run_wrapper --yes
+expect_case "a stopped Keycloak does not stop the restart" down_restart
+
+ps_failed() { rc_is 1 && not_logged "keycloak-scope" && grep -q "docker compose ps konnte" "$WORK/out"; }
+STUB_PS_RC=1 STUB_CHECK_RC=0 run_wrapper --yes
+expect_case "a failing docker compose ps is reported, not taken for a stopped Keycloak" ps_failed
+ps_failed_restart() { ps_failed && logged "up -d" && [[ ! -e $PENDING_FILE ]]; }
+STUB_PS_RC=1 run_wrapper --yes
+expect_case "a failing docker compose ps before the restart leaves it to Compose" ps_failed_restart
+
+scope_old_image() { rc_is 0 && logged "up -d" && ! grep -q "invalid choice\|unrecognized" "$WORK/out"; }
+STUB_LOGIN_RC=2 STUB_LOGIN_ERR="error: unrecognized arguments: --login-only" STUB_SCOPE_RC=2 \
+    STUB_SCOPE_ERR="error: argument command: invalid choice: 'keycloak-scope'" run_wrapper --yes
+expect_case "an image without the scope step is passed over quietly" scope_old_image
+
+login_refused() {
+    rc_is 7 && not_logged "up -d" && [[ -e $PENDING_FILE ]] && grep -q "lehnt die Anmeldung" "$WORK/out" \
+        && grep -q "KEYCLOAK_ADMIN_PASSWORD in $WORK/dir/edulution.env" "$WORK/out"
+}
+STUB_LOGIN_RC=7 STUB_LOGIN_ERR="Keycloak lehnt die Anmeldung von admin am Master-Realm ab (HTTP 401)." run_wrapper --yes
+expect_case "a refused admin login stops the restart and keeps it pending" login_refused
+STUB_LOGIN_RC=1 STUB_LOGIN_ERR="Keycloak antwortet nicht" run_wrapper --yes
+expect_case "another failure of the login check leaves the restart to the scope step" scope_after_restart
+
+scope_login_refused() { rc_is 7 && logged "up -d" && grep -q "kc-admin-api als Default" "$WORK/out"; }
+STUB_SCOPE_RC=7 STUB_SCOPE_ERR="Keycloak lehnt die Anmeldung von admin am Master-Realm ab (HTTP 401)." run_wrapper --yes
+expect_case "a refused login after the restart exits 7 and names the manual way" scope_login_refused
+
+scope_failed() {
+    rc_is 1 && grep -q "Keycloak antwortet nicht" "$WORK/out" && grep -q "erneuter Aufruf des Updates" "$WORK/out" \
+        && grep -q "kc-admin-api als Default" "$WORK/out" && [[ ! -e $PENDING_FILE ]]
+}
+STUB_SCOPE_RC=1 STUB_SCOPE_ERR="Keycloak antwortet nicht" run_wrapper --yes
+expect_case "a failed scope step exits 1 and names the repeat" scope_failed
+# The marker is gone after the restart; the next run finds nothing to do and takes the step again.
+STUB_CHECK_RC=0 run_wrapper --yes
+expect_case "the next run after a failed scope step makes up for it" nothing_scope
 
 # As released: the script's own image is pinned by digest, not by tag.
 DIGEST="sha256:$(printf '%064d' 0)"
